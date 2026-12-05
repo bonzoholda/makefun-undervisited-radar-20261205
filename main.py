@@ -1,39 +1,22 @@
 #!/usr/bin/env python3
-"""Rank the next Roblox breakout (Undervisited Radar).
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
-/input/<id>.in and writes a ranked list of at most 10 eligible game ids
-to /output/<id>.out as {"ranked": [...]}.
+For one snapshot, list the eligible games (under 25,000 visits) most
+likely to reach 100,000 visits within the 30 days after the snapshot.
 
-Method, fitted on the 12 public practice snapshots the kit ships
-(outcomes known: each game's visits 30 days after its snapshot):
+How it decides: a small linear model predicts, for each eligible game,
+the log of the visits it will gain over the next 30 days. The model was
+fitted by ordinary least squares on the kit's 12 public practice
+snapshots (R^2 0.81, residual sd 0.76), with every feature standardised
+inside the snapshot it is scored in. A game's score is the chance its
+predicted gain carries it to 100,000 visits, under lognormal residuals.
+How many games to name follows the week the snapshot comes from, read
+off the platform's own drift: a dead week names none (an empty list is
+the only answer that scores there), a quiet week names up to 3, a
+normal week up to 6, a viral week up to 10.
 
-- For every eligible game (visits < 25,000) predict log(visits in the
-  next 30 days + 1) with a small linear model on features standardised
-  within the snapshot. The model was fit by ordinary least squares on
-  the practice snapshots (R^2 0.81, residual sd 0.79).
-- The features that matter: recent daily level (mean of the last 3
-  days), sustained growth (log-linear slope of daily visits, shrunk
-  toward 1 when the history is short, so a 3-day launch ramp is not
-  mistaken for steady growth), steadiness (standard deviation of
-  day-to-day log changes -- spiky and fading games score badly),
-  favorites share and session length (staying power, noisy but
-  positive), and age (younger games grow faster). A high last-7-days
-  vs first-7-days ratio predicts *lower* future growth once steady
-  growth is accounted for: games that already surged tend to fade.
-- Rank by P(breakout): the chance the game's visits plus its next
-  30 days reach 100,000, under lognormal residuals.
-- Pick count follows the week kind, read off the platform drift
-  (whole-snapshot daily totals, last 3 days vs first 3): a dead week
-  (drift under 1.09 with a near-flat slope) gets an empty list, since
-  any pick scores 0 there and an empty list scores 1; quiet weeks get
-  up to 3 picks, normal weeks up to 6, viral weeks up to 10. The caps
-  are deliberately tight: in a quiet week only 2-4 games break out,
-  and every extra pick dilutes the score, so picking fewer, better
-  games beats picking ten.
-
-Standard library only, no network, no randomness: two runs write
-identical bytes. Runs in milliseconds on a 340-game snapshot.
+Standard library only, no network, no randomness: the same input always
+writes the same bytes. Reads /input/<id>.in, writes /output/<id>.out.
 """
 
 import glob
@@ -43,80 +26,90 @@ import os
 import statistics
 import sys
 
-# Linear model for log(30-day visits + 1), fit by OLS on the 12 public
-# practice snapshots (features standardised within each snapshot).
-INTERCEPT = 8.106601290200153
-COEF = {
-    "log_last3": 1.1866682500199357,
-    "log_visits": 0.2081983311409503,
-    "growth7": -0.2360100656167295,
-    "accel": -0.1699017626956929,
-    "logg": 0.720083132633701,
-    "fav": 0.06392887236988856,
-    "ses": 0.08645800954276431,
-    "age": -0.3462152319092542,
-    "nz": -0.0748048886210321,
-    "logdiff_std": -0.5358360457141291,
+# Fitted by least squares on the 12 public practice snapshots (the fit
+# script lives beside this repository, not in it): the target is
+# log(30-day gain + 1), features standardised within each snapshot.
+OFFSET = 8.009469726074833
+WEIGHTS = {
+    "level3": 1.150209436179443,
+    "level_total": 0.223378075236694,
+    "ratio7": -0.243553808519599,
+    "accel3": -0.150260373040202,
+    "slope": 0.652813643485134,
+    "fav_share": 0.064822453532577,
+    "session": 0.070883370995727,
+    "age_log": -0.360895761007408,
+    "active_days": -0.022176657482035,
+    "wobble": -0.489604501901615,
 }
-KEYS = list(COEF.keys())
-RESID_SD = 0.7874034368012907
+SPREAD = 0.759207906935337
 
-ELIGIBLE_VISITS = 25000
-BREAKOUT_VISITS = 100000
-MAX_PICKS = 10
+ELIGIBLE_UNDER = 25000
+BREAKOUT_AT = 100000
+MOST_PICKS = 10
 
 
-def log_growth(daily):
-    """Per-day multiplier from a log-linear fit on positive days,
-    shrunk toward 1 when few days have any visits."""
+def window_mean(daily, count, from_start=False):
+    """Mean of the first or the last `count` daily counts."""
+    if not daily:
+        return 0.0
+    part = daily[:count] if from_start else daily[-count:]
+    return sum(part) / len(part)
+
+
+def growth_multiplier(daily):
+    """Per-day multiplier from a log-linear fit over the days with
+    visits, eased toward 1 when the history is short: a launch ramp
+    over three days is not the same as steady growth."""
     pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
     if len(pts) < 3:
         return 1.0
     n = len(pts)
-    xm = sum(p[0] for p in pts) / n
-    ym = sum(p[1] for p in pts) / n
-    den = sum((p[0] - xm) ** 2 for p in pts) or 1.0
-    slope = sum((p[0] - xm) * (p[1] - ym) for p in pts) / den
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    den = sum((p[0] - mx) ** 2 for p in pts) or 1.0
+    slope = sum((p[0] - mx) * (p[1] - my) for p in pts) / den
     raw = math.exp(slope)
     nz = len(pts)
     return 1.0 + (raw - 1.0) * (min(nz, 14) / 14.0)
 
 
-def logdiff_std(daily):
-    """Volatility of day-to-day log changes (0 for short histories)."""
-    pts = [math.log(v) for v in daily if v > 0]
-    if len(pts) < 3:
+def jitter(daily):
+    """How jumpy the day-to-day log changes are (0 on short histories):
+    spiky and fading games score badly, steady growers score well."""
+    logs = [math.log(v) for v in daily if v > 0]
+    if len(logs) < 3:
         return 0.0
-    diffs = [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
+    diffs = [logs[i + 1] - logs[i] for i in range(len(logs) - 1)]
     return statistics.pstdev(diffs) if len(diffs) > 1 else 0.0
 
 
-def features(game):
+def summarize(game):
+    """The ten features for one game, in the order WEIGHTS lists them."""
     daily = game["daily_visits"]
-    n = len(daily)
-    last3 = sum(daily[-3:]) / 3.0
-    tail7 = daily[-7:] if n >= 7 else daily
-    head7 = daily[:7] if n >= 7 else daily
-    last7 = sum(tail7) / len(tail7)
-    first7 = sum(head7) / len(head7)
     visits = game["visits"]
+    last3 = window_mean(daily, 3)
+    last7 = window_mean(daily, 7)
+    first7 = window_mean(daily, 7, from_start=True)
     return {
-        "log_last3": math.log(last3 + 1.0),
-        "log_visits": math.log(visits + 1.0),
-        "growth7": last7 / first7 if first7 > 0 else 0.0,
-        "accel": last3 / last7 if last7 > 0 else 0.0,
-        "logg": log_growth(daily),
-        "fav": game["favorites"] / visits if visits > 0 else 0.0,
-        "ses": game["avg_session_min"],
-        "age": math.log(game["days_since_release"]),
-        "nz": float(sum(1 for v in daily if v > 0)),
-        "logdiff_std": logdiff_std(daily),
+        "level3": math.log(last3 + 1.0),
+        "level_total": math.log(visits + 1.0),
+        "ratio7": last7 / first7 if first7 > 0 else 0.0,
+        "accel3": last3 / last7 if last7 > 0 else 0.0,
+        "slope": growth_multiplier(daily),
+        "fav_share": game["favorites"] / visits if visits > 0 else 0.0,
+        "session": game["avg_session_min"],
+        "age_log": math.log(game["days_since_release"]),
+        "active_days": float(sum(1 for v in daily if v > 0)),
+        "wobble": jitter(daily),
     }
 
 
-def platform_drift(games):
-    """(last-3-days / first-3-days ratio, relative daily slope) of the
-    whole snapshot's daily visits."""
+def week_mood(games):
+    """(drift, relative daily slope) of the whole snapshot's totals:
+    the platform's own direction, which says what kind of week this is."""
+    if not games:
+        return 0.0, 0.0
     nd = len(games[0]["daily_visits"])
     totals = [sum(g["daily_visits"][i] for g in games) for i in range(nd)]
     first3 = sum(totals[:3]) / 3.0
@@ -130,45 +123,57 @@ def platform_drift(games):
     return drift, (slope / ym if ym > 0 else 0.0)
 
 
-def norm_cdf(x):
+def pick_limit(drift, rel_slope):
+    """How many games to name for this kind of week (None = none at
+    all): extra picks dilute the score, so quiet weeks stay short."""
+    if drift < 1.09 and rel_slope < 0.010:
+        return 0  # dead week: only the empty list scores
+    if drift < 1.285:
+        return 3
+    if drift < 1.465:
+        return 6
+    return MOST_PICKS
+
+
+def gauss_cdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 
-def rank_games(snapshot):
+def choose(snapshot):
+    """The ranked list of game ids for one snapshot (at most 10).
+    Ties on the breakout chance break toward the smaller id, so the
+    order is fully determined and two runs write identical bytes."""
     games = snapshot["games"]
-    eligible = [g for g in games if g["visits"] < ELIGIBLE_VISITS]
+    eligible = [g for g in games if g["visits"] < ELIGIBLE_UNDER]
     if not eligible:
         return []
-    feats = [features(g) for g in eligible]
-    mu = {k: sum(f[k] for f in feats) / len(feats) for k in KEYS}
-    sd = {}
-    for k in KEYS:
-        var = sum((f[k] - mu[k]) ** 2 for f in feats) / len(feats)
-        sd[k] = math.sqrt(var) or 1.0
-    drift, pslope = platform_drift(games)
-    if drift < 1.09 and pslope < 0.010:
-        return []  # dead week: an empty list is the only passing answer
-    if drift < 1.285:
-        cap = 3
-    elif drift < 1.465:
-        cap = 6
-    else:
-        cap = MAX_PICKS
+    keys = list(WEIGHTS.keys())
+    feats = [summarize(g) for g in eligible]
+    centre = {k: sum(f[k] for f in feats) / len(feats) for k in keys}
+    scale = {}
+    for k in keys:
+        var = sum((f[k] - centre[k]) ** 2 for f in feats) / len(feats)
+        scale[k] = math.sqrt(var) or 1.0
+    drift, rel_slope = week_mood(games)
+    limit = pick_limit(drift, rel_slope)
+    if limit == 0:
+        return []
     scored = []
     for game, f in zip(eligible, feats):
-        pred_log = INTERCEPT + sum(
-            COEF[k] * (f[k] - mu[k]) / sd[k] for k in KEYS)
-        need = BREAKOUT_VISITS - game["visits"]
+        pred = OFFSET + sum(
+            WEIGHTS[k] * (f[k] - centre[k]) / scale[k] for k in keys)
+        need = BREAKOUT_AT - game["visits"]
         if need <= 0:
             prob = 1.0
         else:
-            prob = norm_cdf((pred_log - math.log(need + 1.0)) / RESID_SD)
+            prob = gauss_cdf((pred - math.log(need + 1.0)) / SPREAD)
         scored.append((prob, game["id"]))
     scored.sort(key=lambda r: (-r[0], r[1]))
-    return [gid for _, gid in scored[:cap]]
+    return [gid for _, gid in scored[:limit]]
 
 
-def find_input(argv):
+def pick_input(argv):
+    """The snapshot path: argv, then the input dir, then /input."""
     if len(argv) > 1:
         return argv[1]
     for d in (os.environ.get("MAKEFUN_INPUT_DIR"), "/input"):
@@ -179,7 +184,8 @@ def find_input(argv):
     raise SystemExit("no input snapshot found (pass its path as argv[1])")
 
 
-def find_output(argv, in_path):
+def pick_output(argv, in_path):
+    """The answer path, named after the input case."""
     case_id = os.path.splitext(os.path.basename(in_path))[0]
     if len(argv) > 2:
         return argv[2]
@@ -189,12 +195,12 @@ def find_output(argv, in_path):
     return case_id + ".out"
 
 
-def main(argv):
-    in_path = find_input(argv)
-    out_path = find_output(argv, in_path)
+def run(argv):
+    in_path = pick_input(argv)
+    out_path = pick_output(argv, in_path)
     with open(in_path, "r", encoding="utf-8") as fh:
         snapshot = json.load(fh)
-    picks = rank_games(snapshot)
+    picks = choose(snapshot)
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -205,4 +211,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(run(sys.argv))
